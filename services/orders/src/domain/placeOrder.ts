@@ -62,13 +62,12 @@ export const placeOrder = async (
     await deps.orders.markReserved(orderId, reservation.id);
     await invalidateOrderCache(deps.cache, orderId);
 
-    const paymentKey = paymentIdempotencyKey(orderId);
     const intent = await deps.payments.createIntent(
       {
         orderId,
         amountCents: totalCents,
         currency: customer.currency,
-        idempotencyKey: paymentKey
+        idempotencyKey: `order:${orderId}:intent:v1`  // 인텐트 생성은 1회만
       },
       orderCtx
     );
@@ -76,23 +75,49 @@ export const placeOrder = async (
     await deps.orders.attachPaymentIntent(orderId, intent.id);
     await invalidateOrderCache(deps.cache, orderId);
 
+    // 개선: 캡처 멱등성 키에 intentId 포함 + attemptNumber 준비
+    const captureAttempt = 1;
+    const paymentKey = paymentIdempotencyKey(
+      orderId,
+      intent.id,
+      totalCents,
+      customer.currency,
+      captureAttempt
+    );
     await deps.payments.captureIntent(intent.id, { idempotencyKey: paymentKey }, orderCtx);
     await deps.inventory.commitReservation(reservation.id, orderCtx);
     confirmedOrder = await deps.orders.markConfirmed(orderId);
   } catch (err) {
     if (isErrorCode(err, "INSUFFICIENT_STOCK")) {
+      // INSUFFICIENT_STOCK은 재고 부족 → 보상만 하면 됨
       await deps.orders.markFailed(orderId);
       await invalidateOrderCache(deps.cache, orderId);
       throw err;
     }
 
+    // 다른 에러 → 보상 필요 + 에러 추적
     let compensationError: unknown;
     try {
+      deps.logger.warn("Starting order compensation", {
+        ...orderCtx,
+        hasReservation: !!compensation.reservationId,
+        hasPayment: !!compensation.paymentIntentId,
+        originalError: err instanceof Error ? err.message : String(err)
+      });
+
       await compensateOrderFailure(deps, compensation);
+
+      deps.logger.info("Order compensation succeeded", {
+        ...orderCtx
+      });
     } catch (compErr) {
       compensationError = compErr;
-      deps.logger.error("order compensation failed", {
+      // 보상 실패는 CRITICAL → 관리자 개입 필요
+      deps.logger.error("CRITICAL: Order compensation failed - manual intervention required", {
         ...orderCtx,
+        orderId,
+        hasReservation: !!compensation.reservationId,
+        hasPayment: !!compensation.paymentIntentId,
         error: compErr instanceof Error ? compErr.message : String(compErr)
       });
     } finally {
